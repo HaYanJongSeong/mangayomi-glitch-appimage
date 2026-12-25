@@ -1,0 +1,85 @@
+name: Mirror Mangayomi Glitch AppImage
+
+# Polls the official site's latest.json, and whenever a new Linux AppImage
+# appears, mirrors it into a GitHub Release so Gear Lever can auto-update:
+#   manager=GithubUpdater repo=HaYanJongSeong/mangayomi-glitch-appimage
+#   repo_filename=MangayomiGlitch-x86_64.AppImage
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-mangayomi-glitch
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Resolve latest upstream release
+        id: latest
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://mangayomi-99c143.espr.page/latest.json -o latest.json
+          VERSION=$(python3 -c 'import json; print(json.load(open("latest.json"))["version"])')
+          # Values below come from the upstream JSON; pass them to later steps via
+          # $GITHUB_OUTPUT and always quote them in shell (never inline untrusted text).
+          ASSET=$(python3 - <<'PY'
+          import json
+          d = json.load(open('latest.json'))
+          for a in d.get('assets', []):
+              if a.endswith('-linux-x86_64.AppImage'):
+                  print(a); break
+          PY
+          )
+          test -n "$VERSION"
+          test -n "$ASSET"
+          # Basic validation: version looks like x.y.z, asset URL is HTTPS AppImage on the upstream host
+          echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+          echo "$ASSET" | grep -Eq '^https://mangayomi-99c143\.espr\.page/[A-Za-z0-9._-]+-linux-x86_64\.AppImage$'
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved: version=$VERSION asset=$ASSET"
+
+      - name: Check existing release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.latest.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already exists, skipping."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download AppImage
+        if: steps.check.outputs.exists == 'false'
+        env:
+          ASSET: ${{ steps.latest.outputs.asset }}
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 3 -o MangayomiGlitch-x86_64.AppImage "$ASSET"
+          ls -la MangayomiGlitch-x86_64.AppImage
+          sha256sum MangayomiGlitch-x86_64.AppImage
+          test "$(stat -c%s MangayomiGlitch-x86_64.AppImage)" -gt 50000000
+
+      - name: Publish release
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.latest.outputs.tag }}
+          VERSION: ${{ steps.latest.outputs.version }}
+          ASSET: ${{ steps.latest.outputs.asset }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" MangayomiGlitch-x86_64.AppImage \
+            --title "Mangayomi Glitch $VERSION AppImage" \
+            --notes "Mirror of the official Mangayomi Glitch $VERSION Linux AppImage ($ASSET) for Gear Lever updates."
